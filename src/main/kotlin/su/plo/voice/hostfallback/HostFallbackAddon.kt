@@ -24,6 +24,7 @@ import su.plo.voice.hostfallback.store.PlayerHostStore
 import su.plo.voice.proto.packets.tcp.clientbound.ConnectionPacket
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.time.Duration.Companion.seconds
 
 @Addon(
@@ -33,8 +34,10 @@ import kotlin.time.Duration.Companion.seconds
     authors = ["Apehum"],
 )
 class HostFallbackAddon : AddonInitializer {
-    private val connectionJobs: MutableMap<McPlayer, Job> = HashMap()
-    private val currentHosts: MutableMap<UUID, String> = HashMap()
+    private val connectionJobs: MutableMap<UUID, Job> = ConcurrentHashMap()
+    private val currentHosts: MutableMap<UUID, String> = ConcurrentHashMap()
+    private val mainHosts: MutableMap<UUID, String> = ConcurrentHashMap()
+    private val triedHosts: MutableMap<UUID, Set<String>> = ConcurrentHashMap()
 
     private val voiceProxy: PlasmoVoiceProxy by injectPlasmoVoice()
     private val minecraftProxy by lazy { voiceProxy.minecraftServer }
@@ -63,6 +66,11 @@ class HostFallbackAddon : AddonInitializer {
     }
 
     override fun onAddonShutdown() {
+        connectionJobs.values.forEach { it.cancel() }
+        connectionJobs.clear()
+        mainHosts.clear()
+        triedHosts.clear()
+
         playerHostStore.save(currentHosts)
     }
 
@@ -74,11 +82,12 @@ class HostFallbackAddon : AddonInitializer {
     @EventSubscribe
     fun onClientConnected(event: UdpClientConnectedEvent) {
         val player = event.connection.player.instance
-        currentHosts[player.uuid]?.let { host ->
-            logger.info("$player connected to fallback $host")
+        val uuid = player.uuid
+        currentHosts[uuid]?.let { host ->
+            logger.info("${player.name} connected to fallback $host")
         }
 
-        connectionJobs[player]?.cancel()
+        clearAttemptState(uuid)
     }
 
     @EventSubscribe
@@ -89,54 +98,79 @@ class HostFallbackAddon : AddonInitializer {
         val player = voicePlayer.instance
         if (!player.hasPermission("pv.addon.hostfallback.connect")) return
 
+        val uuid = player.uuid
         val packetHost = "${packet.ip}:${packet.port}"
+        val tried = triedHosts[uuid].orEmpty()
+
         if (packetHost !in config.fallbackHosts) {
-            currentHosts[player.uuid]
-                ?.let {
-                    event.isCancelled = true
-                    logger.info("Trying to connect $player to $it")
-                    voicePlayer.sendConnectionPacket(packet.secret, it)
-                }
+            mainHosts[uuid] = packetHost
+
+            val savedHost = currentHosts[uuid]
+            if (savedHost != null && savedHost in config.fallbackHosts && savedHost !in tried) {
+                event.isCancelled = true
+                triedHosts[uuid] = tried + savedHost
+                logger.info("Trying to connect ${player.name} to $savedHost")
+                voicePlayer.sendConnectionPacket(packet.secret, savedHost)
+                return
+            }
+
+            triedHosts[uuid] = tried + packetHost
+        } else {
+            triedHosts[uuid] = tried + packetHost
         }
 
-        connectionJobs[player]?.cancel()
-        connectionJobs[player] =
+        connectionJobs.remove(uuid)?.cancel()
+        connectionJobs[uuid] =
             CoroutineScope(Dispatchers.Default).launch {
                 delay(config.connectionWindowSeconds.seconds)
-                if (voicePlayer.hasVoiceChat()) return@launch
-
-                val nextHost = nextHost(currentHosts[player.uuid])
-                if (nextHost == null) {
-                    logger.warn("Failed to connect player $player to any host")
-                    currentHosts.remove(player.uuid)
+                if (!player.isOnline || voicePlayer.hasVoiceChat()) {
+                    clearAttemptState(uuid)
                     return@launch
                 }
 
-                logger.info("Trying to connect $player to $nextHost")
+                val currentTried = triedHosts[uuid].orEmpty()
+                val nextFallback = config.fallbackHosts.firstOrNull { it !in currentTried }
+                if (nextFallback != null) {
+                    logger.info("Trying to connect ${player.name} to $nextFallback")
 
-                currentHosts[player.uuid] = nextHost
+                    currentHosts[uuid] = nextFallback
+                    triedHosts[uuid] = currentTried + nextFallback
 
-                voicePlayer.sendConnectionPacket(packet.secret, nextHost)
+                    voicePlayer.sendConnectionPacket(packet.secret, nextFallback)
+                    return@launch
+                }
+
+                val mainHost = mainHosts[uuid]
+                if (mainHost != null && mainHost !in currentTried) {
+                    logger.info("Fallback hosts failed for ${player.name}, trying main host $mainHost")
+
+                    currentHosts.remove(uuid)
+                    triedHosts[uuid] = currentTried + mainHost
+
+                    voicePlayer.sendConnectionPacket(packet.secret, mainHost)
+                    return@launch
+                }
+
+                logger.warn("Failed to connect player ${player.name} to any host")
+                currentHosts.remove(uuid)
+                clearAttemptState(uuid)
             }
     }
 
     private fun onPlayerQuit(player: McPlayer) {
-        connectionJobs[player]?.cancel()
+        clearAttemptState(player.uuid)
     }
 
-    private fun nextHost(current: String?): String? {
-        if (current == null) {
-            return config.fallbackHosts.firstOrNull()
-        }
-
-        val indexOfCurrent = config.fallbackHosts.indexOf(current)
-        val next = config.fallbackHosts.getOrNull(indexOfCurrent + 1)
-
-        return next
+    private fun clearAttemptState(uuid: UUID) {
+        connectionJobs.remove(uuid)?.cancel()
+        triedHosts.remove(uuid)
+        mainHosts.remove(uuid)
     }
 
     private fun reloadConfig() {
         this.config = AddonConfig.loadConfig(getAddonFolder())
+
+        currentHosts.entries.removeIf { (_, host) -> host !in config.fallbackHosts }
 
         try {
             currentHosts.putAll(
