@@ -18,7 +18,7 @@ class JsonPlayerHostStore(
         }
 
         return try {
-            gson.fromJson(file.readText(), mapType)
+            gson.fromJson<Map<UUID, String>>(file.readText(), mapType) ?: emptyMap()
         } catch (e: Throwable) {
             throw RuntimeException("Failed to parse json", e)
         }

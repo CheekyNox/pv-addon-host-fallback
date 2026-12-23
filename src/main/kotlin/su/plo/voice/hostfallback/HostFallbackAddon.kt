@@ -58,6 +58,7 @@ class HostFallbackAddon : AddonInitializer {
             )
 
         reloadConfig()
+        loadPlayerHosts()
 
         minecraftProxy.permissionManager.register(
             "pv.addon.hostfallback.connect",
@@ -108,6 +109,7 @@ class HostFallbackAddon : AddonInitializer {
             val savedHost = currentHosts[uuid]
             if (savedHost != null && savedHost in config.fallbackHosts && savedHost !in tried) {
                 event.isCancelled = true
+                connectionJobs.remove(uuid)?.cancel()
                 triedHosts[uuid] = tried + savedHost
                 logger.info("Trying to connect ${player.name} to $savedHost")
                 voicePlayer.sendConnectionPacket(packet.secret, savedHost)
@@ -171,7 +173,9 @@ class HostFallbackAddon : AddonInitializer {
         this.config = AddonConfig.loadConfig(getAddonFolder())
 
         currentHosts.entries.removeIf { (_, host) -> host !in config.fallbackHosts }
+    }
 
+    private fun loadPlayerHosts() {
         try {
             currentHosts.putAll(
                 playerHostStore
